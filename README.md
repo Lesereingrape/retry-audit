@@ -162,7 +162,9 @@ exactly its own findings and nothing else:
 The "measured" column comes from a fake `aiohttp` session that counts requests and always
 replies `200` with a body that cannot be decoded — the harness in the PRs above, not an
 inference from reading the code. `bey`, `trugen`, `bithuman`, `simli` and `avatartalk` were
-checked the same way and are clean; the tool reports them as clean too.
+checked the same way and are clean; the tool reports them as clean too. Read that as "no decode
+failure re-posts", not "nothing re-posts": four of those five would appear if a truncated body
+counted as a failed send, which is the open question in [Scope](#scope).
 
 ## Sweep beyond livekit
 
@@ -273,7 +275,8 @@ nothing to say about them either way. Streamlit's 143 POSTs are `page.request.po
 files plus one `requests.post` in `credentials.py`, none inside a retry region. A zero here is the tool
 agreeing with a library's design, which is the outcome to want.
 
-Two candidates were dropped because they were only ever present in a stale local clone:`browser_use/sync/auth.py` and `litellm/scripts/verify_adaptive_router.py` are both gone from
+Two candidates were dropped because they were only ever present in a stale local clone:
+`browser_use/sync/auth.py` and `litellm/scripts/verify_adaptive_router.py` are both gone from
 upstream `main`. **Run this against a fresh checkout.** A finding on a path that no longer exists
 is not a finding, it is a closed PR.
 
@@ -304,6 +307,29 @@ does not resolve a project-local one: dd-trace-py's
 on a POST helper is a retry loop it never enters. That one happens to be safe — it stops as soon
 as a `Response` comes back, so an accepted request is not re-sent — but a custom name is a blind
 spot, not a clean bill of health.
+
+Two more gaps are measured rather than guessed, and one of them is deliberately still open.
+`@backoff.on_exception(expo, RETRIABLE_EXCEPTIONS, ...)` names a tuple built at module scope, which the
+pass reads as an unresolvable class name and therefore matches against nothing. Inlining those
+assignments from the file's own module level changes no verdict anywhere it was run — 0 new findings
+across thirteen trees, including nucliadb, which has 47 retry-named decorators and 689 POST sites.
+So the resolution is not shipped: a model change that buys nothing on real code is noise risk without
+evidence, and the gap is written here instead.
+
+The other one is a question about the exception table at the top of this file. `await resp.json()` and
+`await resp.text()` can also fail as *transfer* errors — `aiohttp.ClientPayloadError`, a
+`ClientError` that `except (ClientError, TimeoutError)` catches and a narrow `except ValueError` does
+not. Teaching the pass that raises the sweep's record counts: livekit/agents 14 → 28, apache/airflow
+16 → 24, litellm 1 → 2. Records are not sites, and the difference is the whole point: airflow's 24
+records are the same 8 Dataprep sites, and litellm's 2 are the same 1. livekit/agents does gain
+**five** new sites — `bey/avatar.py:128`, `bithuman/avatar.py:656`, `hamming/_transport.py:98`,
+`simli/avatar.py:293`, `trugen/avatar.py:138` — all of them POSTs whose success body is read inside a
+clause that catches `ClientError`, which is why the "clean" row in the validation table above is
+narrower than it sounds. None of them is published as a finding here: a truncated body from a
+provider that already returned 200 is a different probability from a wrong `Content-Type`, and four of
+those five files are already under review in the PRs above. It would still not reach nucliadb, where
+both gaps compound — an unresolved alias hides a payload-error retry whether or not the payload error
+is modelled.
 
 Single-function also means one frame deep, which is how `ray`'s zero stays honest. Its
 `create_cluster_env` (`release/ray_release/cluster_manager/minimal.py:31`) is decorated with
