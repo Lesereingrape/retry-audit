@@ -6,7 +6,7 @@ import textwrap
 
 import pytest
 
-from retry_audit import catches, scan_source, stats_source
+from retry_audit import catches, core, scan_source, stats_source
 
 
 def found(source: str) -> list[str]:
@@ -555,3 +555,35 @@ def test_stats_separates_a_mock_patcher_from_an_http_patch() -> None:
 def test_stats_counts_an_unparsable_file_instead_of_failing_the_tree() -> None:
     stats = stats_source("def broken(:")
     assert (stats.files, stats.unparsed) == (0, 1)
+
+
+READ_LOOP = """
+import aiohttp
+
+
+async def create(session):
+    for _ in range(3):
+        try:
+            resp = await session.post(URL, json=body)
+            return await resp.{method}()
+        except aiohttp.ClientError:
+            await asyncio.sleep(1)
+"""
+
+
+def test_only_json_is_modelled_as_a_body_read() -> None:
+    """Scope says a truncated `.text()` is invisible here; that sentence is this test.
+
+    `aiohttp.ClientPayloadError` is a `ClientError`, so the clause below does catch a body
+    that stops arriving -- but the pass only knows the `.json()` spelling can fail at all, so
+    the re-post goes unreported. Five livekit plugin sites sit behind this line.
+    """
+    assert found(READ_LOOP.format(method="text")) == []
+    assert found(READ_LOOP.format(method="read")) == []
+    assert found(READ_LOOP.format(method="json")) == ["aiohttp.ContentTypeError"]
+
+
+def test_payload_error_is_not_an_escape_of_a_json_read() -> None:
+    """The other half of the same gap: widening the raise set, not the read spellings."""
+    assert "aiohttp.ClientPayloadError" not in core.ASYNC_JSON_RAISES
+    assert catches("aiohttp.ClientError", "aiohttp.ClientPayloadError")

@@ -319,17 +319,25 @@ evidence, and the gap is written here instead.
 The other one is a question about the exception table at the top of this file. `await resp.json()` and
 `await resp.text()` can also fail as *transfer* errors — `aiohttp.ClientPayloadError`, a
 `ClientError` that `except (ClientError, TimeoutError)` catches and a narrow `except ValueError` does
-not. Teaching the pass that raises the sweep's record counts: livekit/agents 14 → 28, apache/airflow
-16 → 24, litellm 1 → 2. Records are not sites, and the difference is the whole point: airflow's 24
-records are the same 8 Dataprep sites, and litellm's 2 are the same 1. livekit/agents does gain
-**five** new sites — `bey/avatar.py:128`, `bithuman/avatar.py:656`, `hamming/_transport.py:98`,
-`simli/avatar.py:293`, `trugen/avatar.py:138` — all of them POSTs whose success body is read inside a
-clause that catches `ClientError`, which is why the "clean" row in the validation table above is
-narrower than it sounds. None of them is published as a finding here: a truncated body from a
-provider that already returned 200 is a different probability from a wrong `Content-Type`, and four of
-those five files are already under review in the PRs above. It would still not reach nucliadb, where
-both gaps compound — an unresolved alias hides a payload-error retry whether or not the payload error
-is modelled.
+not. Seeing that takes two changes: the payload error has to join what an awaited body read raises, and
+`.text()` and `.read()` have to count as body reads at all. Together they move livekit/agents from 14
+records over 9 sites to 28 over **14**, and the five new sites are `bey/avatar.py:128`,
+`bithuman/avatar.py:656`, `hamming/_transport.py:98`, `simli/avatar.py:293`, `trugen/avatar.py:138` —
+all of them POSTs whose success body is read inside a clause that catches `ClientError`, which is why
+the "clean" row in the validation table above is narrower than it sounds. The same two changes move
+nothing in apache/airflow (16 records over the same 8 Dataprep sites, before and after) or litellm (1
+record, 1 site): those bodies already fail as an exception their clause catches, so neither the record
+count nor the site count can grow. Only the first change, without the second, takes livekit to 23
+records and still names no new site — the missing body reads are what hide the five.
+
+Records are not sites, and holding them apart is the point. An earlier draft of this paragraph quoted
+airflow 16 → 24 and litellm 1 → 2; those came from a probe that edited the shipped raise-tables in
+place, so the baseline it compared against already contained the change being measured. Deep-copying
+the tables per model is what produces the numbers above. None of the five is published as a finding
+here: a truncated body from a provider that already returned 200 is a different probability from a
+wrong `Content-Type`, and four of those five files are already under review in the PRs above. It would
+still not reach nucliadb, where both gaps compound — an unresolved alias hides a payload-error retry
+whether or not the payload error is modelled, and the tree reports 0 records under either change.
 
 Single-function also means one frame deep, which is how `ray`'s zero stays honest. Its
 `create_cluster_env` (`release/ray_release/cluster_manager/minimal.py:31`) is decorated with
