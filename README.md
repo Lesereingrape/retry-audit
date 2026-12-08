@@ -170,6 +170,13 @@ so the second request is a different resource. Every finding is a question about
 line, not a verdict. `httpx` and `requests` clients are modelled; sync `urllib3`, `gcloud`,
 and queue consumers are not.
 
+The decorator pass matches four names (`retry`, `retry_async`, `retry_sync`, `on_exception`) and
+does not resolve a project-local one: dd-trace-py's
+`@fibonacci_backoff_with_jitter(attempts=5, until=lambda result: isinstance(result, Response))`
+on a POST helper is a retry loop it never enters. That one happens to be safe — it stops as soon
+as a `Response` comes back, so an accepted request is not re-sent — but a custom name is a blind
+spot, not a clean bill of health.
+
 ## Tests
 
 ```bash
