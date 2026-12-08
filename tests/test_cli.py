@@ -78,3 +78,41 @@ def test_json_carries_the_clause_and_the_type_that_reached_it(target, capsys) ->
     assert record["call_line"] == 6
     assert record["handler_line"] == 8
     assert record["caught"] == ["aiohttp.ClientError", "asyncio.TimeoutError"]
+
+
+MOCKED = """
+import unittest.mock
+
+async def _apply(response):
+    for attempt in range(max_retry + 1):
+        try:
+            with unittest.mock.patch("clock"):
+                return await response.json()
+        except Exception as e:
+            await asyncio.sleep(interval)
+"""
+
+
+def test_stats_prints_what_the_pass_saw_instead_of_findings(target, capsys) -> None:
+    assert main(["--stats", target(MOCKED)]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert (
+        "files=1 unparsed=0 retry_loops=1 retry_decorators=0 post=0 patch=0 "
+        "mock_patch=1 findings=0" in out
+    )
+
+
+def test_stats_json_uses_the_field_names(capsys, tmp_path) -> None:
+    (tmp_path / "client.py").write_text(BAD.lstrip(chr(10)), encoding="utf-8")
+    assert main(["--stats", "--json", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "files": 1,
+        "unparsed": 0,
+        "loops": 1,
+        "decorators": 0,
+        "posts": 1,
+        "patches": 0,
+        "mock_patches": 0,
+        "findings": 1,
+    }

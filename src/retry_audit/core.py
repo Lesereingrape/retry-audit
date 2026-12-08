@@ -25,7 +25,7 @@ import ast
 import io
 import tokenize
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 # child -> direct parents, enough to answer "does `except P` also catch C?"
@@ -70,6 +70,10 @@ ASYNC_JSON_RAISES = {"aiohttp.ContentTypeError"}
 SYNC_JSON_RAISES = {"requests.JSONDecodeError"}
 
 SIDE_EFFECT_METHODS = {"post", "patch"}
+# `mock.patch()` stands in for an attribute, it does not send a PATCH request. Matching the
+# verb on the attribute name alone counted 102 of pip's 103 `.patch(` sites as mutating requests.
+MOCK_ROOT_NAMES = {"mock", "mocker"}
+MOCK_PATCH_MODULES = {"mock", "unittest.mock"}
 RETRY_WORDS = ("retry", "retries", "attempt", "attempts", "backoff")
 IGNORE_MARKER = "retry-audit: idempotent"
 _KNOWN_TYPES = set(_EXCEPTION_PARENTS) | {
@@ -133,6 +137,29 @@ def _call_name(func: ast.expr) -> str:
 def _attr(func: ast.expr) -> str:
     name = _call_name(func)
     return name.rsplit(".", 1)[-1] if name else ""
+
+
+def _mock_patcher_names(tree: ast.AST) -> set[str]:
+    """Names in this file that spell the mocking patcher instead of an HTTP verb."""
+    out = set(MOCK_ROOT_NAMES)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out.update(
+                (alias.asname or alias.name).split(".")[0]
+                for alias in node.names
+                if alias.name in MOCK_PATCH_MODULES
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module in MOCK_PATCH_MODULES:
+            out.update(alias.asname or alias.name for alias in node.names)
+    return out
+
+
+def _is_mock_patching(func: ast.expr, mock_names: set[str]) -> bool:
+    """True for `mock.patch(...)` and the bare `patch(...)` imported from a mocking module."""
+    parts = _call_name(func).split(".")
+    if len(parts) == 1:
+        return parts[0] in mock_names
+    return any(part in mock_names for part in parts[:-1])
 
 
 def _handler_names(node: ast.ExceptHandler) -> tuple[str, ...]:
@@ -248,12 +275,14 @@ class _Analyzer:
         region: ast.For | ast.While | ast.FunctionDef | ast.AsyncFunctionDef,
         comments: dict[int, str],
         imports: set[str],
+        mock_names: set[str],
     ) -> None:
         self.file = file
         self.func = func
         self.region = region
         self.comments = comments
         self.imports = imports
+        self.mock_names = mock_names
         self.awaited: set[int] = set()
         self.side_effects: list[tuple[int, str]] = []
         self.findings: list[Finding] = []
@@ -271,7 +300,8 @@ class _Analyzer:
         if isinstance(node, ast.Call):
             attr = _attr(node.func)
             if attr in SIDE_EFFECT_METHODS:
-                self.side_effects.append((node.lineno, attr))
+                if not (attr == "patch" and _is_mock_patching(node.func, self.mock_names)):
+                    self.side_effects.append((node.lineno, attr))
             elif attr in DECODE_RAISES:
                 for exc in _decode_raises(attr, id(node) in self.awaited, self.imports):
                     pending.setdefault(exc, attr)
@@ -433,20 +463,26 @@ def _imports(tree: ast.AST) -> set[str]:
 
 def scan_source(source: str, path: str = "<string>") -> list[Finding]:
     """Every place where a retry loop can re-send a request because reading its reply failed."""
-    tree = ast.parse(source, filename=path)
+    return _analyze(ast.parse(source, filename=path), path, source)
+
+
+def _analyze(tree: ast.AST, path: str, source: str) -> list[Finding]:
     comments = _commented_lines(source)
     imports = _imports(tree)
+    mock_names = _mock_patcher_names(tree)
     findings: list[Finding] = []
     funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
     for func in funcs:
         deco = _retry_decorator(func.decorator_list)
         if deco:
-            analyzer = _Analyzer(path, func.name, func, comments, imports)
+            analyzer = _Analyzer(path, func.name, func, comments, imports, mock_names)
             findings.extend(analyzer.analyze_decorator(deco))
         for loop in [n for n in ast.walk(func) if isinstance(n, (ast.For, ast.While))]:
-            if _is_retry_loop(loop):
-                findings.extend(_Analyzer(path, func.name, loop, comments, imports).analyze())
+            if not _is_retry_loop(loop):
+                continue
+            analyzer = _Analyzer(path, func.name, loop, comments, imports, mock_names)
+            findings.extend(analyzer.analyze())
 
     unique: dict[tuple[str, int, int, str], Finding] = {}
     for f in findings:
@@ -454,17 +490,88 @@ def scan_source(source: str, path: str = "<string>") -> list[Finding]:
     return sorted(unique.values(), key=lambda f: (f.file, f.call_line, f.handler_line, f.escaped))
 
 
-def scan_paths(paths: Iterable[str | Path]) -> list[Finding]:
-    out: list[Finding] = []
+@dataclass
+class Stats:
+    """What the checker actually sees in a tree, so a published count can be re-run."""
+
+    files: int = 0
+    unparsed: int = 0
+    loops: int = 0
+    decorators: int = 0
+    posts: int = 0
+    patches: int = 0
+    mock_patches: int = 0
+    findings: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+    def merge(self, other: Stats) -> None:
+        for key, value in other.as_dict().items():
+            setattr(self, key, getattr(self, key) + value)
+
+    def __str__(self) -> str:
+        return (
+            f"files={self.files} unparsed={self.unparsed} retry_loops={self.loops} "
+            f"retry_decorators={self.decorators} post={self.posts} patch={self.patches} "
+            f"mock_patch={self.mock_patches} findings={self.findings}"
+        )
+
+
+def stats_source(source: str, path: str = "<string>") -> Stats:
+    """The same single pass the checker makes, counted rather than reported."""
+    try:
+        tree = ast.parse(source, filename=path)
+    except (SyntaxError, ValueError):
+        return Stats(unparsed=1)
+    stats = Stats(files=1, findings=len(_analyze(tree, path, source)))
+    mock_names = _mock_patcher_names(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            attr = _attr(node.func)
+            if attr == "post":
+                stats.posts += 1
+            elif attr == "patch":
+                key = "mock_patches" if _is_mock_patching(node.func, mock_names) else "patches"
+                setattr(stats, key, getattr(stats, key) + 1)
+        elif isinstance(node, (ast.For, ast.While)):
+            stats.loops += _is_retry_loop(node)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stats.decorators += _retry_decorator(node.decorator_list) is not None
+    return stats
+
+
+def collect_stats(paths: Iterable[str | Path]) -> Stats:
+    total = Stats()
+    for file in _python_files(paths):
+        try:
+            source = file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            total.unparsed += 1
+            continue
+        total.merge(stats_source(source, str(file)))
+    return total
+
+
+def _python_files(paths: Iterable[str | Path]) -> Iterable[Path]:
     for raw in paths:
         path = Path(raw)
         files = sorted(path.rglob("*.py")) if path.is_dir() else [path]
         for file in files:
-            hidden = {".git", "node_modules", "build", ".venv"}
-            if any(part.startswith(".") or part in hidden for part in file.parts):
-                continue
-            try:
-                out.extend(scan_source(file.read_text(encoding="utf-8"), str(file)))
-            except (SyntaxError, UnicodeDecodeError, OSError):
-                continue
+            if not _skip_path(file):
+                yield file
+
+
+def _skip_path(file: Path) -> bool:
+    hidden = {".git", "node_modules", "build", ".venv"}
+    return any(part.startswith(".") or part in hidden for part in file.parts)
+
+
+def scan_paths(paths: Iterable[str | Path]) -> list[Finding]:
+    out: list[Finding] = []
+    for file in _python_files(paths):
+        try:
+            out.extend(scan_source(file.read_text(encoding="utf-8"), str(file)))
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            continue
     return out

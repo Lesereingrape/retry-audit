@@ -6,7 +6,7 @@ import textwrap
 
 import pytest
 
-from retry_audit import catches, scan_source
+from retry_audit import catches, scan_source, stats_source
 
 
 def found(source: str) -> list[str]:
@@ -189,6 +189,82 @@ def test_patch_is_a_side_effect() -> None:
     assert (
         found(
             """
+        async def _update(self, url, payload):
+            for attempt in range(max_retry + 1):
+                try:
+                    async with self._session.patch(url, json=payload) as response:
+                        return await response.json()
+                except Exception as e:
+                    await asyncio.sleep(interval)
+        """
+        )
+        != []
+    )
+
+
+def test_mock_patch_is_not_an_http_patch() -> None:
+    """54 of pip's 55 `.patch(` sites are `mock.patch`, which sends nothing."""
+    assert (
+        found(
+            """
+        import unittest.mock
+
+        async def _apply(response):
+            for attempt in range(max_retry + 1):
+                try:
+                    with unittest.mock.patch("clock"):
+                        return await response.json()
+                except Exception as e:
+                    await asyncio.sleep(interval)
+        """
+        )
+        == []
+    )
+    assert (
+        found(
+            """
+        from unittest import mock
+
+        async def _apply(response):
+            for attempt in range(max_retry + 1):
+                try:
+                    with mock.patch("client.timeout"):
+                        return await response.json()
+                except Exception as e:
+                    await asyncio.sleep(interval)
+        """
+        )
+        == []
+    )
+
+
+def test_bare_patch_imported_from_mock_is_not_an_http_patch() -> None:
+    assert (
+        found(
+            """
+        import json
+        from unittest.mock import patch
+
+        def _apply(body):
+            for attempt in range(max_retry + 1):
+                try:
+                    with patch("time.sleep"):
+                        return json.loads(body)
+                except Exception as e:
+                    time.sleep(interval)
+        """
+        )
+        == []
+    )
+
+
+def test_real_patch_survives_a_mock_import_in_the_same_file() -> None:
+    """The exclusion keys on the receiver, so a client PATCH in a test-shaped file is still sent."""
+    assert (
+        found(
+            """
+        from unittest import mock
+
         async def _update(self, url, payload):
             for attempt in range(max_retry + 1):
                 try:
@@ -449,3 +525,33 @@ def test_message_names_the_line_to_fix() -> None:
         "POST at line 5 is sent again when `json()` raises aiohttp.ContentTypeError, retried by "
         "`except aiohttp.ClientError, asyncio.TimeoutError` at line 7"
     )
+
+
+MOCK_LOOP = """
+from unittest import mock
+
+async def _apply(self, response):
+    for attempt in range(max_retry + 1):
+        try:
+            with mock.patch("client.timeout"):
+                return await response.json()
+        except Exception as e:
+            await asyncio.sleep(interval)
+"""
+
+
+def test_stats_separates_a_mock_patcher_from_an_http_patch() -> None:
+    """The published tables are the tool's own counts now, so these have to be exact."""
+    stats = stats_source(MOCK_LOOP)
+    assert (stats.files, stats.loops, stats.mock_patches, stats.patches, stats.findings) == (
+        1,
+        1,
+        1,
+        0,
+        0,
+    )
+
+
+def test_stats_counts_an_unparsable_file_instead_of_failing_the_tree() -> None:
+    stats = stats_source("def broken(:")
+    assert (stats.files, stats.unparsed) == (0, 1)

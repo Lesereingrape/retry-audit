@@ -71,7 +71,12 @@ No dependencies beyond the standard library; the analysis is pure `ast`.
 retry-audit path/to/package              # print findings, exit 1 if any
 retry-audit --json src/                  # machine-readable
 retry-audit -q .                         # print nothing, only set the exit code
+retry-audit --stats ./vllm-main          # what the pass saw, not what it found
 ```
+
+`--stats` is the counter behind every number in the sweep tables below: files read, retry
+constructs, `post`/`patch` sites, the `mock.patch` sites it refuses to count as requests, and
+findings. It always exits `0`, so it is a measuring tool rather than a gate.
 
 Exit code is `0` when nothing was found and `1` when something was, so it drops into a CI
 step as-is. Findings are ordered by file and line.
@@ -103,6 +108,37 @@ That shape is `livekit-plugins-ultravox`'s real code, and it is not a bug. Neith
 request whose success body is never read (`return` on a 2xx, parse in the caller), nor a
 `GET`/`DELETE`, nor a loop that takes one attempt per call.
 
+### `mock.patch` is not an HTTP PATCH
+
+Side effects are matched by attribute name, which means `mock.patch("…")` looks like a PATCH.
+Running the checker across the sweep's test suites made that concrete: `livekit/agents` has 168
+`.patch(` call sites and **none** of them sends anything — they are `mock.patch` in the plugin
+tests. Same for `docker-py` (2 `post`, 0 `patch`, 40 `mock.patch`), and `vllm` counts 1030
+`mock.patch` against 26 real PATCH sites.
+
+The matcher now resolves the receiver before it believes the verb: a `patch` call is skipped when
+the leftmost name is `mock` or `mocker`, when any part of the receiver chain is a name imported
+from `unittest.mock`, or when `patch` itself came from a mocking module (the bare
+`with patch("clock")` spelling). `post` is never skipped, and a client `PATCH` in a file that
+imports `mock` is still reported — both are test cases. `--stats` prints the two counts apart so a
+reader can see what was set aside.
+
+Re-running the sweep with the fix moved no published finding, because none of the trees above had
+a retry construct wrapped around a mock. That is the lucky part of the story: a checker that
+reports `mock.patch` as a duplicate write is one you learn to run with `src/` only, which is
+exactly how a real finding in a test harness gets filtered out by hand and lost.
+
+The same name hazard survives one library over: `responses.post(…)` and `aioresponses(…).post(…)`
+*register* a mocked route, and the matcher still reads them as requests. It is measured rather than
+fixed, and the measurement is itself name-based — one pass over the sweep counted three such sites, a
+wider pattern set (adding `requests_mock.post` and `httpretty`) finds 38: 32 in airflow's
+`providers/apache/druid/tests/unit/apache/druid/hooks/test_druid.py`, 6 in dagster's
+`python_modules/libraries/dagster-airbyte/dagster_airbyte_tests/test_resources.py`. Neither number
+changes the tables: airflow's 16 records are all in `hooks/dataprep.py`, and dagster reports 0
+findings, so no row below contains a route registration. If a tree starts producing them, the
+receiver rule is where the fix belongs — and an exact count of them is not worth publishing, because
+that is the same guess that produced the false positives above.
+
 ## Validated against livekit/agents
 
 Run over `livekit-plugins/` at `upstream/main`: **13 findings in 8 files**, and those 8 are
@@ -130,17 +166,22 @@ checked the same way and are clean; the tool reports them as clean too.
 
 ## Sweep beyond livekit
 
-Same analysis, decorator pass on, over twenty-eight other Python trees
-(`prefect`, `mlflow`, `huggingface_hub`, `litellm`, `storm`, `nucliadb`, `locust`, `crewai`,
-`astrbot`, `deer-flow`, apache/airflow, `snowflake-connector-python`, `databricks-sql-python`,
-`clickhouse-connect`, `minio-py`, `opentelemetry-python`, `dagster`, `superset`, plus the
-inference track below). Three produced real findings, and reading each one is what makes the
+Same analysis, decorator pass on, over forty-six other Python trees — 87,247 `.py` files, and every
+count in this section is the printed output of one `retry-audit --stats` call on that tree, not a
+number kept in a notebook: `prefect`, `mlflow`, `huggingface_hub`, `litellm`, `storm`, `nucliadb`,
+`locust`, `crewai`, `astrbot`, `deer-flow`, apache/airflow, `snowflake-connector-python`,
+`databricks-sql-python`, `clickhouse-connect`, `minio-py`, `opentelemetry-python`, `dagster`,
+`superset`, `pip`, `ansible`, `transformers`, `openai-python`, `botocore`, `distributed`,
+`streamlit`, `uvicorn`, `nats.py`, `client_python`, `deepeval`, `dd-trace-py`, `conan`,
+`poetry`, `langchain`, `ragflow`, `sentry-python`, `elasticsearch-py`, `prompt-layer`, `facebook-wda`,
+plus the inference track below. Three produced real findings, and reading each one is what makes the
 tool worth running rather than just interesting —
 
 * **apache/airflow**: 16 findings, all of them the Dataprep hook's 8 `@retry`-decorated POST
-  methods ([PR #78434](https://github.com/apache/airflow/pull/78434)). The rest of that tree has
-  97 retry-decorated functions, and the 3 others that send a POST or PATCH are correct code and
-  stay quiet: the Snowflake OAuth request retries only through
+  methods ([PR #78434](https://github.com/apache/airflow/pull/78434)). `--stats` counts 44 functions
+  in that tree whose decorator name is one of the four the pass matches, and sets 18239 `mock.patch`
+  sites aside; the 3 retry-decorated senders outside Dataprep are correct code and stay quiet: the
+  Snowflake OAuth request retries only through
   `retry_if_exception(_is_retryable_oauth_error)` and never parses the body inside the retried
   call, and the two Cloud SQL PATCH loops wait for a long-running operation to finish rather than
   re-sending the change.
@@ -150,8 +191,11 @@ tool worth running rather than just interesting —
 * `deer-flow/docs/experiments/task-continuity-20260912/common.py:86` and `:131`: the handler names
   the decode error it just caught as a retryable condition. Experiment code, low value either way.
 
-The rest are true negatives, which is the other half of the answer. `prefect` has 18
-retry-decorated functions (12 `@retry`, 6 `@retry_async_fn`) and not one of them sends a POST.
+The rest are true negatives, which is the other half of the answer. `prefect` (3924 files, 556 retry
+loops) has 12 functions carrying one of the four decorator names the pass matches, and not one of
+them sends a POST. The pass misses a shape there entirely: `@retry_async_fn` is project-local, appears
+on 5 files, and none of those files contains a `post` or `patch` call either — checked by hand, because
+the pass would not have looked. That is the blind spot in [Scope](#scope), not a clean bill of health.
 `databricks-sql-python` has no `post`/`patch` call site in the tree at all, and
 `snowflake-connector-python`, `clickhouse-connect` and `minio-py` retry inside
 urllib3/`HTTPAdapter`, whose default `allowed_methods` excludes POST — a different question, one
@@ -159,20 +203,26 @@ this tool does not try to answer.
 
 ### The inference track
 
-Ten more trees, each a fresh `codeload` tarball of its default branch, counted the same way:
+Ten more trees, each a fresh `codeload` tarball of its default branch, counted by `retry-audit --stats`
+(the whole table is the transcribed output of ten `--stats` calls, so a column cannot drift from the tool):
 
-| tree | `.py` files | `.post` / `.patch` | decorators named like a retry | findings |
-| --- | --- | --- | --- | --- |
-| `vllm-project/vllm` | 7036 | 892 / 56 | 4 | 1 |
-| `sgl-project/sglang` | 10135 | 1006 / 360 | 3 | 4 (3 sites) |
-| `ray-project/ray` | 5266 | 404 / 461 | 12 | 0 |
-| `huggingface/transformers` | 5303 | 26 / 36 | 9 | 0 |
-| `modal-labs/modal-client` | 574 | 15 / 51 | 13 | 0 |
-| `celery/celery` | 461 | 0 / 1 | 13 | 0 |
-| `docker/docker-py` | 136 | 2 / 40 | 0 | 0 |
-| `NVIDIA/TensorRT-LLM` | 345 | 6 / 0 | 0 | 0 |
-| `deepspeedai/DeepSpeed` | 1209 | 0 / 7 | 0 | 0 |
-| `encode/httpx` | 60 | 33 / 3 | 0 | 0 |
+| tree | `.py` files | retry loops | `post` / `patch` | `mock.patch` ignored | findings |
+| --- | --- | --- | --- | --- | --- |
+| `vllm-project/vllm` | 7005 | 372 | 926 / 26 | 1030 | 1 |
+| `sgl-project/sglang` | 10041 | 462 | 1022 / 28 | 3092 | 4 (3 sites) |
+| `ray-project/ray` | 5249 | 794 | 403 / 14 | 1685 | 0 |
+| `huggingface/transformers` | 5300 | 30 | 26 / 6 | 282 | 0 |
+| `modal-labs/modal-client` | 574 | 69 | 15 / 0 | 67 | 0 |
+| `celery/celery` | 461 | 56 | 0 / 0 | 908 | 0 |
+| `docker/docker-py` | 136 | 5 | 2 / 0 | 40 | 0 |
+| `NVIDIA/TensorRT-LLM` | 311 | 35 | 4 / 4 | 62 | 0 |
+| `deepspeedai/DeepSpeed` | 1209 | 12 | 0 / 3 | 57 | 0 |
+| `encode/httpx` | 60 | 2 | 33 / 3 | 0 | 0 |
+
+The `patch` column is small almost everywhere because most of what an attribute-name match calls a PATCH
+is `mock.patch`: sglang sets aside 3092 of 3120, celery all 908 of its 908, docker-py all 40. Two earlier
+drafts of this table listed the merged counts (`1006 / 360`, `0 / 1`, `2 / 40`) and were wrong in the
+direction that makes a checker look busier than it is.
 
 Five records over four sites, every one of them in a test harness or a dev script, and reading
 each is what keeps the table honest rather than impressive. `simple_eval_common.py:327` is
@@ -189,15 +239,41 @@ case. The other two — `python/sglang/test/simple_eval_common.py:327`,
 `test/registered/vlm/test_rust_native_mm_mmmu.py:91` — re-POST a *generation* when the body
 will not parse, which spends compute and creates nothing, in eval code nobody ships.
 
-`ray`'s zero is the number worth explaining, because it has 404 POST and 461 PATCH call sites
-and twelve decorators whose name says retry. They are narrow or aimed at reads:
+`ray`'s zero is the number worth explaining, because it has 403 POST and 14 PATCH call sites
+across 794 retry loops and seven decorators whose name says retry (and 1685 `mock.patch` sites the
+pass now sets aside). They are narrow or aimed at reads:
 `python/ray/autoscaler/_private/gcp/node_provider.py:35` retries only on `BrokenPipeError`,
 `release/ray_release/cluster_manager/minimal.py:31` passes `exceptions=(ClusterEnvCreateError,)`,
-and `.buildkite/copy_files.py:30`'s bare `@retry` wraps a GET. It is also the clearest example
-of what this pass cannot see — see [Scope](#scope).
+and `.buildkite/copy_files.py:30`'s bare `@retry` wraps a GET. That last one is not even inside the
+seven: the walker skips any path component starting with a dot, so `--stats` never reads
+`.buildkite/`. Scanning that file on its own gives `files=1 retry_loops=1 retry_decorators=1 post=1
+findings=0`, which is the whole difference between the table's 794 loops and the 795 a plain `rglob`
+sees. It is also the clearest example of what this pass cannot see — see [Scope](#scope).
 
-Two candidates were dropped because they were only ever present in a stale local clone:
-`browser_use/sync/auth.py` and `litellm/scripts/verify_adaptive_router.py` are both gone from
+Seven more infrastructure trees, each fetched as a fresh tarball the same day, produced nothing worth
+a pull request. They are listed so nobody sweeps them twice on the way to a number:
+
+| tree | `.py` files | retry loops | `post` / `patch` | `mock.patch` ignored | findings |
+| --- | --- | --- | --- | --- | --- |
+| `streamlit/streamlit` | 1317 | 68 | 143 / 0 | 2350 | 0 |
+| `openai/openai-python` | 2624 | 49 | 198 / 0 | 76 | 0 |
+| `nats-io/nats.py` | 226 | 94 | 0 / 0 | 4 | 0 |
+| `dask/distributed` | 334 | 640 | 3 / 3 | 28 | 0 |
+| `boto/botocore` | 292 | 21 | 0 / 0 | 216 | 0 |
+| `encode/uvicorn` | 84 | 14 | 1 / 0 | 7 | 0 |
+| `prometheus/client_python` | 50 | 3 | 0 / 0 | 3 | 0 |
+
+`openai-python` is the one a reader would expect to appear, and the reason it does not is a good
+design rather than luck: its retries go through `retry_request`, which re-runs a request only after an
+`APIStatusError` was chosen from the response's *status and headers* (`_should_retry` reads
+`x-should-retry`), and the body is parsed by `_process_response` after the retry loop has already
+returned — so a decode failure cannot re-open the request. `botocore` and `client_python` are quiet for
+a duller reason: neither builds a request with a `.post(` attribute (`0` sites), so this pass has
+nothing to say about them either way. Streamlit's 143 POSTs are `page.request.post` in Playwright e2e
+files plus one `requests.post` in `credentials.py`, none inside a retry region. A zero here is the tool
+agreeing with a library's design, which is the outcome to want.
+
+Two candidates were dropped because they were only ever present in a stale local clone:`browser_use/sync/auth.py` and `litellm/scripts/verify_adaptive_router.py` are both gone from
 upstream `main`. **Run this against a fresh checkout.** A finding on a path that no longer exists
 is not a finding, it is a closed PR.
 
@@ -208,6 +284,19 @@ that an endpoint is documented as safe to repeat, or that a payload is generated
 so the second request is a different resource. Every finding is a question about a specific
 line, not a verdict. `httpx` and `requests` clients are modelled; sync `urllib3`, `gcloud`,
 and queue consumers are not.
+
+The file walk skips any path component starting with a dot (plus `node_modules` and `build`), which is
+what keeps `.git` internals out of a repo-wide run — and, less comfortably, what keeps `.buildkite`,
+`.github` and `.circleci` out too. Those are exactly the directories where "retry the deploy call"
+lives, so a clean tree-wide number does not mean the CI helpers are clean. Point the tool at one of
+them explicitly to see it.
+
+The 14th site in livekit/agents is the proof, and it is not one of the PRs: `livekit-agents`'
+own gateway client (`livekit/agents/inference/avatar.py:435`) POSTs `/avatar/sessions` inside
+`for i in range(max_retry + 1)` with `except aiohttp.ClientError` around it. It is correct —
+one `Idempotency-Key` is generated per `start()` before the loop and sent on every attempt, so
+a retried create replays the first result instead of paying for a second session. Nothing in
+that function's own text says the gateway honours the key, so the tool cannot know it either.
 
 The decorator pass matches four names (`retry`, `retry_async`, `retry_sync`, `on_exception`) and
 does not resolve a project-local one: dd-trace-py's
@@ -233,8 +322,10 @@ and the reason every finding here ends as a question about a line.
 pytest
 ```
 
-32 tests: each of the shapes above as a reduced client, both retry spellings, the
-`catches()` subtype rules they depend on, and the CLI's exit codes and JSON record.
+39 tests: each of the shapes above as a reduced client, both retry spellings, the
+`catches()` subtype rules they depend on, the `mock.patch` exclusion in both of its spellings
+(plus the case that a real client PATCH still reports in a file that imports `mock`), the
+`--stats` counters, and the CLI's exit codes and JSON record.
 
 ## Prior art
 
