@@ -130,12 +130,12 @@ checked the same way and are clean; the tool reports them as clean too.
 
 ## Sweep beyond livekit
 
-Same analysis, decorator pass on, over eighteen other Python trees
+Same analysis, decorator pass on, over twenty-eight other Python trees
 (`prefect`, `mlflow`, `huggingface_hub`, `litellm`, `storm`, `nucliadb`, `locust`, `crewai`,
 `astrbot`, `deer-flow`, apache/airflow, `snowflake-connector-python`, `databricks-sql-python`,
-`clickhouse-connect`, `minio-py`, `opentelemetry-python`, `dagster`, `superset`). Three produced
-real findings, and reading each one is what makes the tool worth running rather than just
-interesting —
+`clickhouse-connect`, `minio-py`, `opentelemetry-python`, `dagster`, `superset`, plus the
+inference track below). Three produced real findings, and reading each one is what makes the
+tool worth running rather than just interesting —
 
 * **apache/airflow**: 16 findings, all of them the Dataprep hook's 8 `@retry`-decorated POST
   methods ([PR #78434](https://github.com/apache/airflow/pull/78434)). The rest of that tree has
@@ -157,6 +157,45 @@ retry-decorated functions (12 `@retry`, 6 `@retry_async_fn`) and not one of them
 urllib3/`HTTPAdapter`, whose default `allowed_methods` excludes POST — a different question, one
 this tool does not try to answer.
 
+### The inference track
+
+Ten more trees, each a fresh `codeload` tarball of its default branch, counted the same way:
+
+| tree | `.py` files | `.post` / `.patch` | decorators named like a retry | findings |
+| --- | --- | --- | --- | --- |
+| `vllm-project/vllm` | 7036 | 892 / 56 | 4 | 1 |
+| `sgl-project/sglang` | 10135 | 1006 / 360 | 3 | 4 (3 sites) |
+| `ray-project/ray` | 5266 | 404 / 461 | 12 | 0 |
+| `huggingface/transformers` | 5303 | 26 / 36 | 9 | 0 |
+| `modal-labs/modal-client` | 574 | 15 / 51 | 13 | 0 |
+| `celery/celery` | 461 | 0 / 1 | 13 | 0 |
+| `docker/docker-py` | 136 | 2 / 40 | 0 | 0 |
+| `NVIDIA/TensorRT-LLM` | 345 | 6 / 0 | 0 | 0 |
+| `deepspeedai/DeepSpeed` | 1209 | 0 / 7 | 0 | 0 |
+| `encode/httpx` | 60 | 33 / 3 | 0 | 0 |
+
+Five records over four sites, every one of them in a test harness or a dev script, and reading
+each is what keeps the table honest rather than impressive. `simple_eval_common.py:327` is
+counted twice because the handler at line 339 catches both exception types the decode can raise
+there (`json.JSONDecodeError` and `requests.JSONDecodeError`), which is the deduplication the
+report documents rather than two bugs.
+
+Two of the four sites are deadline-bounded readiness polls against a server the same script
+started: `tests/v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py:718`
+(`while time.monotonic() < deadline` around a `/v1/completions` probe, `except
+requests.RequestException: pass`) and `python/sglang/compile_deep_gemm.py:157` (rank-0 warms
+`/generate` inside a `while` with `time.sleep(10)`). That is the `# retry-audit: idempotent`
+case. The other two — `python/sglang/test/simple_eval_common.py:327`,
+`test/registered/vlm/test_rust_native_mm_mmmu.py:91` — re-POST a *generation* when the body
+will not parse, which spends compute and creates nothing, in eval code nobody ships.
+
+`ray`'s zero is the number worth explaining, because it has 404 POST and 461 PATCH call sites
+and twelve decorators whose name says retry. They are narrow or aimed at reads:
+`python/ray/autoscaler/_private/gcp/node_provider.py:35` retries only on `BrokenPipeError`,
+`release/ray_release/cluster_manager/minimal.py:31` passes `exceptions=(ClusterEnvCreateError,)`,
+and `.buildkite/copy_files.py:30`'s bare `@retry` wraps a GET. It is also the clearest example
+of what this pass cannot see — see [Scope](#scope).
+
 Two candidates were dropped because they were only ever present in a stale local clone:
 `browser_use/sync/auth.py` and `litellm/scripts/verify_adaptive_router.py` are both gone from
 upstream `main`. **Run this against a fresh checkout.** A finding on a path that no longer exists
@@ -176,6 +215,17 @@ does not resolve a project-local one: dd-trace-py's
 on a POST helper is a retry loop it never enters. That one happens to be safe — it stops as soon
 as a `Response` comes back, so an accepted request is not re-sent — but a custom name is a blind
 spot, not a clean bill of health.
+
+Single-function also means one frame deep, which is how `ray`'s zero stays honest. Its
+`create_cluster_env` (`release/ray_release/cluster_manager/minimal.py:31`) is decorated with
+`exceptions=(ClusterEnvCreateError,)`, and its body only calls `create_cluster_env_from_image`.
+That helper (`release/ray_release/anyscale_util.py:106`) wraps *both* the SDK create and the
+`result.result.id` read in `except Exception` and re-raises as `ClusterEnvCreateError` — the
+exact type the decorator names. A create the server accepted, whose response carries no id,
+therefore does get re-sent, and no single-function pass sees the pair. It is not a bug there
+because the helper first searches for a cluster env by a name derived from the image and test,
+so the retry normally reuses the one it just made — a fact about that API, not about the loop,
+and the reason every finding here ends as a question about a line.
 
 ## Tests
 
