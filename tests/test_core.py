@@ -366,6 +366,72 @@ def test_line_comment_marks_an_intentionally_idempotent_post() -> None:
     )
 
 
+def test_a_bare_retry_decorator_re_runs_the_post() -> None:
+    """tenacity's default retries on every exception, including a body it could not parse."""
+    finding = one(
+        """
+        import httpx
+        from tenacity import retry
+
+        @retry
+        def _create(client, url, payload):
+            response = client.post(url, json=payload)
+            return response.json()
+        """
+    )
+    assert finding.clause == "@retry"
+    assert finding.escaped == "json.JSONDecodeError"
+    assert finding.call_line == 7
+    assert finding.handler_line == 5
+
+
+def test_a_retry_decorator_on_a_narrower_type_is_not_a_retry() -> None:
+    assert (
+        found(
+            """
+        import aiohttp
+        from tenacity import retry, retry_if_exception_type
+
+        @retry(retry=retry_if_exception_type((aiohttp.ClientConnectionError,)), reraise=True)
+        async def _create(session, url, payload):
+            async with session.post(url, json=payload) as response:
+                return await response.json()
+        """
+        )
+        == []
+    )
+
+
+def test_backoff_list_of_types_re_runs_the_post() -> None:
+    finding = one(
+        """
+        import backoff, httpx
+
+        @backoff.on_exception(backoff.expo, ValueError, max_tries=3)
+        def _create(client, url, payload):
+            return client.post(url, json=payload).json()
+    """
+    )
+    assert finding.clause == "@backoff.on_exception"
+    assert finding.verb == "post"
+
+
+def test_retry_decorator_on_a_get_is_not_reported() -> None:
+    assert (
+        found(
+            """
+        import httpx
+        from tenacity import retry
+
+        @retry
+        def _poll(client, url):
+            return client.get(url).json()
+        """
+        )
+        == []
+    )
+
+
 def test_message_names_the_line_to_fix() -> None:
     source = """
         async def _post(self, url, payload):
@@ -380,6 +446,6 @@ def test_message_names_the_line_to_fix() -> None:
     assert finding.call_line == 5
     assert str(finding).startswith("<string>:5: _post: ")
     assert finding.message == (
-        "POST at line 5 is sent again when `json()` raises aiohttp.ContentTypeError, caught by "
-        "the retrying `except aiohttp.ClientError, asyncio.TimeoutError` at line 7"
+        "POST at line 5 is sent again when `json()` raises aiohttp.ContentTypeError, retried by "
+        "`except aiohttp.ClientError, asyncio.TimeoutError` at line 7"
     )

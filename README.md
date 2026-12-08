@@ -15,7 +15,7 @@ async def _post(self, url, payload):
 
 ```
 api.py:4: _post: POST at line 4 is sent again when `json()` raises aiohttp.ContentTypeError,
-caught by the retrying `except aiohttp.ClientError, asyncio.TimeoutError` at line 6
+retried by `except aiohttp.ClientError, asyncio.TimeoutError` at line 6
 ```
 
 The provider created the resource on the first attempt. The loop does not know that, so it
@@ -40,6 +40,22 @@ gets re-sent. `aiohttp.ContentTypeError` is the one that surprises people: it is
 `aiohttp.ClientError` but not a `ValueError`, which is why a loop that correctly guards
 `except ValueError: raise non_retryable` still re-posts when the body is served as
 `text/plain`.
+
+## What counts as a retry
+
+Two spellings: a loop that sleeps and goes again, and a decorator that re-runs the whole
+call. The decorator is easier to miss because there is no `except` anywhere in the file:
+
+```python
+@backoff.on_exception(backoff.expo, Exception, max_tries=3)
+def create_session(url, payload):
+    return requests.post(url, json=payload).json()   # the POST is re-run too
+```
+
+tenacity retries on *every* exception unless told otherwise, and `backoff.on_exception`
+re-runs for any subtype of the type it names — so a bare `@retry`, or one narrowed to
+`ValueError`, still re-sends the request when the body will not parse. A decorator narrowed
+to connection errors does not, and the tool stays quiet.
 
 ## Install
 
@@ -112,6 +128,29 @@ replies `200` with a body that cannot be decoded — the harness in the PRs abov
 inference from reading the code. `bey`, `trugen`, `bithuman`, `simli` and `avatartalk` were
 checked the same way and are clean; the tool reports them as clean too.
 
+## Sweep beyond livekit
+
+Same analysis, decorator pass on, over eleven other Python trees
+(`prefect`, `mlflow`, `huggingface_hub`, `litellm`, `storm`, `nucliadb`, `locust`, `crewai`,
+`astrbot`, `browser-use`, `deer-flow`): livekit is the only one with a cluster of them. Six
+findings came back, and reading each one is what makes the tool worth running rather than
+just interesting —
+
+* `huggingface_hub/utils/_oauth_device.py:111`: repeats the device-authorization POST on a bad body.
+  Device-code polling *is* the design (RFC 8628), so this is the `# retry-audit: idempotent`
+  case, not a bug.
+* `litellm/scripts/verify_adaptive_router.py:77`: `except Exception` → sleep → re-POST. Real,
+  but a local verification script, not the shipped client.
+* `browser_use/sync/auth.py:173` and `:225`: token poll under `except Exception`. Argues the
+  same way as the device-code case; worth a maintainer's read, not a drive-by PR.
+* `deer-flow/docs/experiments/.../common.py:86` and `:131`: the handler names the decode
+  error it just caught as a retryable condition. Experiment code, low value either way.
+
+The decorator pass does reach real code — 7 decorated functions in `prefect` and `storm` —
+and reports none of them, because their bodies call an SDK or a `head`/`delete` instead of
+creating something. Silence there is the correct answer, and it is the reason the pass is
+guarded by the same "does this clause actually loop" check as the loops are.
+
 ## Scope
 
 Static, single-function: it cannot know that a provider deduplicates by `client_request_id`,
@@ -126,8 +165,8 @@ and queue consumers are not.
 pytest
 ```
 
-28 tests: each of the shapes above as a reduced client, the `catches()` subtype rules they
-depend on, and the CLI's exit codes and JSON record.
+32 tests: each of the shapes above as a reduced client, both retry spellings, the
+`catches()` subtype rules they depend on, and the CLI's exit codes and JSON record.
 
 ## Prior art
 

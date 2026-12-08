@@ -107,13 +107,14 @@ class Finding:
     caught: tuple[str, ...]
     escaped: str
     """The exception that reaches the clause, as it is actually raised."""
+    clause: str = ""
+    """How the retry is spelled: `except Exception`, `@retry`, ..."""
 
     @property
     def message(self) -> str:
         return (
             f"{self.verb.upper()} at line {self.call_line} is sent again when `{self.decode}()` "
-            f"raises {self.escaped}, caught by the retrying "
-            f"`except {', '.join(self.caught)}` at line {self.handler_line}"
+            f"raises {self.escaped}, retried by `{self.clause}` at line {self.handler_line}"
         )
 
     def __str__(self) -> str:
@@ -238,19 +239,19 @@ def _decode_raises(spelling: str, awaited: bool, imports: set[str]) -> set[str]:
 
 
 class _Analyzer:
-    """One retry loop: which decode failures can still reach an enclosing handler."""
+    """One retry region: which decode failures can still reach the construct that retries."""
 
     def __init__(
         self,
         file: str,
         func: str,
-        loop: ast.For | ast.While,
+        region: ast.For | ast.While | ast.FunctionDef | ast.AsyncFunctionDef,
         comments: dict[int, str],
         imports: set[str],
     ) -> None:
         self.file = file
         self.func = func
-        self.loop = loop
+        self.region = region
         self.comments = comments
         self.imports = imports
         self.awaited: set[int] = set()
@@ -258,12 +259,9 @@ class _Analyzer:
         self.findings: list[Finding] = []
 
     def analyze(self) -> list[Finding]:
-        for child in ast.iter_child_nodes(self.loop):
+        for child in ast.iter_child_nodes(self.region):
             self.walk(child, {})
-        unique: dict[tuple[int, int, str], Finding] = {}
-        for f in self.findings:
-            unique.setdefault((f.call_line, f.handler_line, f.escaped), f)
-        return sorted(unique.values(), key=lambda f: (f.call_line, f.handler_line, f.escaped))
+        return self.analyze_deduped()
 
     def walk(self, node: ast.AST, pending: dict[str, str]) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -300,9 +298,10 @@ class _Analyzer:
                 break
             names = _handler_names(handler)
             handled = {e for e in inner if any(catches(n, e) for n in names)}
+            clause = "except " + ", ".join(names)
             for exc in sorted(handled):
                 if _retries(handler, exc):
-                    self.report(handler, names, {exc}, inner)
+                    self.report(clause, names, handler.lineno, {exc}, inner)
             for exc in handled:
                 inner.pop(exc, None)
         for child in list(node.orelse) + list(node.finalbody):
@@ -314,14 +313,16 @@ class _Analyzer:
 
     def report(
         self,
-        handler: ast.ExceptHandler,
+        clause: str,
         names: tuple[str, ...],
+        at_line: int,
         handled: set[str],
         decode_of: dict[str, str],
+        call: tuple[str, int] | None = None,
     ) -> None:
-        verb, call_line = self.nearest_post(handler.lineno)
+        verb, call_line = call if call is not None else self.nearest_post(at_line)
         if not call_line:
-            # Nothing in this loop creates anything, so a retry cannot duplicate a record.
+            # Nothing in this region creates anything, so a retry cannot duplicate a record.
             return
         if IGNORE_MARKER in self.comments.get(call_line, ""):
             return
@@ -330,19 +331,86 @@ class _Analyzer:
                 Finding(
                     file=self.file,
                     func=self.func,
-                    loop_line=self.loop.lineno,
+                    loop_line=self.region.lineno,
                     call_line=call_line,
                     verb=verb,
                     decode=decode_of.get(escaped, "json"),
-                    handler_line=handler.lineno,
+                    handler_line=at_line,
                     caught=names,
                     escaped=escaped,
+                    clause=clause,
                 )
             )
+
+    def analyze_decorator(self, deco: tuple[int, str, tuple[str, ...]]) -> list[Finding]:
+        """A `@retry` decorator re-runs the whole call, POST included."""
+        line, clause, types = deco
+        pending: dict[str, str] = {}
+        for stmt in self.region.body:
+            self.walk(stmt, pending)
+        escaping = {e for e in pending if any(catches(t, e) for t in types)}
+        side = self.side_effects[0] if self.side_effects else (0, "")
+        first = (side[1], side[0])
+        for exc in sorted(escaping):
+            self.report(clause, types, line, {exc}, pending, call=first)
+        return self.analyze_deduped()
+
+    def analyze_deduped(self) -> list[Finding]:
+        unique: dict[tuple[int, int, str], Finding] = {}
+        for f in self.findings:
+            unique.setdefault((f.call_line, f.handler_line, f.escaped), f)
+        return sorted(unique.values(), key=lambda f: (f.call_line, f.handler_line, f.escaped))
 
     def nearest_post(self, before_line: int) -> tuple[str, int]:
         earlier = [s for s in self.side_effects if s[0] <= before_line] or self.side_effects
         return (earlier[-1][1], earlier[-1][0]) if earlier else ("", 0)
+
+
+RETRY_DECORATORS = {"retry", "retry_async", "retry_sync", "on_exception"}
+
+
+def _type_names(node: ast.expr) -> tuple[str, ...]:
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return tuple(_call_name(e) for e in elts if isinstance(e, (ast.Name, ast.Attribute)))
+
+
+def _retried_types(call: ast.Call | None) -> tuple[str, ...]:
+    """Which exceptions make the decorator run the function again; tenacity's default is all."""
+    if call is not None and _attr(call.func) == "on_exception" and len(call.args) > 1:
+        names = _type_names(call.args[1])
+        if names:
+            return names
+    for kw in call.keywords if call is not None else ():
+        if kw.arg != "retry":
+            continue
+        names = _picker_types(kw.value)
+        if names:
+            return names
+        break
+    return ("Exception",)
+
+
+def _picker_types(picker: ast.expr) -> tuple[str, ...]:
+    """The types named by `retry=retry_if_exception_type(...)`; empty for any other policy."""
+    if not isinstance(picker, ast.Call) or not _attr(picker.func).startswith(
+        "retry_if_exception_type"
+    ):
+        return ()
+    return _type_names(picker.args[0]) if picker.args else ()
+
+
+def _retry_decorator(
+    decorators: list[ast.expr],
+) -> tuple[int, str, tuple[str, ...]] | None:
+    """(line, how it is spelled, exception types it retries on) for a retry decorator."""
+    for node in decorators:
+        head = node.func if isinstance(node, ast.Call) else node
+        if _attr(head) not in RETRY_DECORATORS:
+            continue
+        clause = "@" + (_call_name(head) or "retry")
+        types = _retried_types(node if isinstance(node, ast.Call) else None)
+        return getattr(node, "lineno", 0), clause, types
+    return None
 
 
 def _is_retry_loop(loop: ast.For | ast.While) -> bool:
@@ -372,6 +440,10 @@ def scan_source(source: str, path: str = "<string>") -> list[Finding]:
     funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
     for func in funcs:
+        deco = _retry_decorator(func.decorator_list)
+        if deco:
+            analyzer = _Analyzer(path, func.name, func, comments, imports)
+            findings.extend(analyzer.analyze_decorator(deco))
         for loop in [n for n in ast.walk(func) if isinstance(n, (ast.For, ast.While))]:
             if _is_retry_loop(loop):
                 findings.extend(_Analyzer(path, func.name, loop, comments, imports).analyze())
