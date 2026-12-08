@@ -277,6 +277,42 @@ nothing to say about them either way. Streamlit's 143 POSTs are `page.request.po
 files plus one `requests.post` in `credentials.py`, none inside a retry region. A zero here is the tool
 agreeing with a library's design, which is the outcome to want.
 
+### Six agent-framework trees
+
+The same `--stats` run, six more trees, each a fresh tarball fetched the day the table below was
+transcribed. These are not in the 84,238-file count above — that figure was taken before they were
+pulled, and this section exists so the difference is visible instead of quietly edited away.
+
+| tree | `.py` files | retry loops | `post` / `patch` | `mock.patch` ignored | findings |
+| --- | --- | --- | --- | --- | --- |
+| `google/adk-python` | 2207 | 112 | 206 / 12 | 1772 | 0 |
+| `microsoft/autogen` | 546 | 25 | 19 / 2 | 64 | 0 |
+| `langchain-ai/langgraph` | 485 | 46 | 52 / 10 | 43 | 0 |
+| `modelcontextprotocol/python-sdk` | 869 | 15 | 253 / 1 | 10 | 0 |
+| `pydantic/pydantic-ai` | 3009 | 372 | 467 / 7 | 463 | 0 |
+| `openai/openai-agents-python` | 1022 | 72 | 23 / 0 | 212 | 2 |
+
+Five zeroes, and one pair of records that a reader should see explained rather than filed. Both live
+in `src/agents/extensions/sandbox/cloudflare/sandbox.py`, both under the same shape:
+`_persist_workspace_via_http` (`@retry_async` at 1445, POST at 1464) and `_post_workspace_archive`
+(`@retry_async` at 1516, POST at 1526) — two of the 11 decorators the pass matched. Each does
+`body = await resp.json(content_type=None)` inside `try/except Exception: pass` (1467–1470, 1534–1537),
+then raises a typed error carrying
+`retryable=_cloudflare_retryability_for_status(resp.status)`. A handler whose body is just `pass` falls
+through to the next attempt as far as this analyzer is concerned, which is why the pair is reported at all.
+It is not a re-send decision: the decode is swallowed there, and the exception that reaches `retry_if`
+(1447, 1517 — `isinstance(exc, aiohttp.ClientError) or _is_transient_workspace_error(exc)`) is the typed
+one, whose retryability `_is_transient_workspace_error` (sandbox.py:202) reads off the HTTP status alone.
+The upload comment at 1513 ("Each upload attempt sends the same validated bytes") is the other half: the
+repeat posts the same archive. Declined as correct code the pass cannot model, in the same family as
+openai-python's `retry_request` above.
+
+Two of those four were, though, never real. This table's openai-agents column read `4` until the rule
+described in [Scope](#scope) shipped: the tool was naming an exception that `content_type=None` makes
+impossible. Re-running the six trees after the fix changes no other row, and of the four trees whose
+numbers this file publishes, only the twelve-file check above moved — so livekit's 14, airflow's 16,
+litellm's 1 and nucliadb's 0 stand as written.
+
 Two candidates were dropped because they were only ever present in a stale local clone:
 `browser_use/sync/auth.py` and `litellm/scripts/verify_adaptive_router.py` are both gone from
 upstream `main`. **Run this against a fresh checkout.** A finding on a path that no longer exists
@@ -332,6 +368,21 @@ record, 1 site): those bodies already fail as an exception their clause catches,
 count nor the site count can grow. Only the first change, without the second, takes livekit to 23
 records and still names no new site — the missing body reads are what hide the five.
 
+Precision cuts the other way too, and one example is fixed in the code rather than documented as a gap.
+`await resp.json(content_type=None)` cannot fail as `aiohttp.ContentTypeError`: aiohttp guards the
+mimetype check with a truthiness test on that argument (`if content_type:`), so a literal `None` — or an
+empty string — removes that failure mode from the call. The released analyzer read the callee's name and
+not its keywords, so it reported ContentTypeError re-posts for exactly the spelling that prevents them.
+Twelve files across livekit/agents, apache/airflow, litellm, nucliadb and openai-agents use the keyword;
+scanning those twelve with the rule and without it moves exactly one record set — openai-agents'
+`sandbox.py`, 4 records to 2 — and leaves livekit/agents (14 records over 9 sites), apache/airflow (16 over
+8), litellm (1) and nucliadb (0) exactly as published. Of the six trees in the table above, only
+openai-agents contains the call at all, which is why five of the six rows are identical before and after.
+`tests/test_core.py` pins both halves:
+bare `json()` and `json(loads=json.loads)` still raise ContentTypeError, `json(content_type=None)` and
+`json(content_type='')` no longer do. A record that a library makes structurally impossible is a false
+positive of the same kind as `mock.patch`, found a week later and in a corner nobody thought to look in.
+
 Records are not sites, and holding them apart is the point. An earlier draft of this paragraph quoted
 airflow 16 → 24 and litellm 1 → 2; those came from a probe that edited the shipped raise-tables in
 place, so the baseline it compared against already contained the change being measured. Deep-copying
@@ -358,11 +409,11 @@ and the reason every finding here ends as a question about a line.
 pytest
 ```
 
-41 tests: each of the shapes above as a reduced client, both retry spellings, the
+42 tests: each of the shapes above as a reduced client, both retry spellings, the
 `catches()` subtype rules they depend on, the `mock.patch` exclusion in both of its spellings
 (plus the case that a real client PATCH still reports in a file that imports `mock`), the two
-statements in [Scope](#scope) about what a body read is allowed to fail as, the
-`--stats` counters, and the CLI's exit codes and JSON record.
+statements in [Scope](#scope) about what a body read is allowed to fail as, the one about what
+`content_type=None` removes, the `--stats` counters, and the CLI's exit codes and JSON record.
 
 ## Prior art
 

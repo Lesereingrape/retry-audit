@@ -255,11 +255,26 @@ def _commented_lines(source: str) -> dict[int, str]:
     return out
 
 
-def _decode_raises(spelling: str, awaited: bool, imports: set[str]) -> set[str]:
+def _skips_content_type_check(node: ast.Call) -> bool:
+    """`await resp.json(content_type=None)` never raises ContentTypeError.
+
+    aiohttp guards the mimetype check with a truthiness test on the argument, so a
+    literal ``None`` (or an empty string) removes that failure mode from the call.
+    """
+    for kw in node.keywords:
+        if kw.arg == "content_type" and isinstance(kw.value, ast.Constant) and not kw.value.value:
+            return True
+    return False
+
+
+def _decode_raises(
+    spelling: str, awaited: bool, imports: set[str], *, skips_content_type: bool = False
+) -> set[str]:
     out = set(DECODE_RAISES[spelling])
     if spelling == "json":
         if awaited:
-            out |= ASYNC_JSON_RAISES
+            if not skips_content_type:
+                out |= ASYNC_JSON_RAISES
         elif "requests" in imports:
             out |= SYNC_JSON_RAISES
     return out
@@ -303,7 +318,13 @@ class _Analyzer:
                 if not (attr == "patch" and _is_mock_patching(node.func, self.mock_names)):
                     self.side_effects.append((node.lineno, attr))
             elif attr in DECODE_RAISES:
-                for exc in _decode_raises(attr, id(node) in self.awaited, self.imports):
+                raises = _decode_raises(
+                    attr,
+                    id(node) in self.awaited,
+                    self.imports,
+                    skips_content_type=_skips_content_type_check(node),
+                )
+                for exc in raises:
                     pending.setdefault(exc, attr)
         if isinstance(node, ast.Try):
             self.visit_try(node, pending)

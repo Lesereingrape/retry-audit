@@ -587,3 +587,31 @@ def test_payload_error_is_not_an_escape_of_a_json_read() -> None:
     """The other half of the same gap: widening the raise set, not the read spellings."""
     assert "aiohttp.ClientPayloadError" not in core.ASYNC_JSON_RAISES
     assert catches("aiohttp.ClientError", "aiohttp.ClientPayloadError")
+
+
+CT_LOOP = """
+import aiohttp
+
+
+async def create(session):
+    for _ in range(3):
+        try:
+            resp = await session.post(URL, json=body)
+            return await resp.{call}
+        except aiohttp.ClientError:
+            await asyncio.sleep(1)
+"""
+
+
+def test_content_type_none_drops_only_the_mimetype_error() -> None:
+    """`ClientResponse.json` guards its mimetype check with `if content_type:`, so a literal
+    `None` removes `ContentTypeError` and nothing else.
+
+    That spelling is how openai-agents reads the Cloudflare sandbox replies; reporting the
+    mimetype error there turns a deliberate opt-out into a finding, which is why the pass
+    reads the keyword instead of the method name alone.
+    """
+    assert found(CT_LOOP.format(call="json()")) == ["aiohttp.ContentTypeError"]
+    assert found(CT_LOOP.format(call="json(loads=json.loads)")) == ["aiohttp.ContentTypeError"]
+    assert found(CT_LOOP.format(call="json(content_type=None)")) == []
+    assert found(CT_LOOP.format(call="json(content_type='')")) == []
