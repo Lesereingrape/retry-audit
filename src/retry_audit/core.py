@@ -1,0 +1,398 @@
+"""Find retry loops that re-issue a side-effecting request the server already accepted.
+
+The bug class: a loop posts a request that creates something (a session, a reservation,
+an invoice, a job), reads the response body, and an `except` clause in the same loop
+treats a *decode* failure as a *transport* failure. The request landed, so the next
+iteration creates a second copy of whatever the endpoint creates.
+
+The domain knowledge that makes this findable statically is which exceptions reading a
+body can raise. `aiohttp`'s `response.json()` raises `json.JSONDecodeError` (a
+`ValueError`) *or* `aiohttp.ContentTypeError` (an `aiohttp.ClientError`, **not** a
+`ValueError`). So a loop that guards `except ValueError: raise non_retryable` and then
+handles `except aiohttp.ClientError` by sleeping still re-posts -- the one shape that
+reaches the transport handler is the one the guard did not name.
+
+Catching the decode error is not enough to call it a bug: the clause also has to run the
+loop around again. `_retries()` walks the clause with the exception type bound, so an
+`if not is_recoverable: break` whose flag came from `isinstance(e, (ClientConnectionError,
+TimeoutError))` counts as an exit for a body-decoding failure and is left alone, while a
+clause that reaches its sleep is reported.
+"""
+
+from __future__ import annotations
+
+import ast
+import io
+import tokenize
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+# child -> direct parents, enough to answer "does `except P` also catch C?"
+_EXCEPTION_PARENTS: dict[str, set[str]] = {
+    "json.JSONDecodeError": {"ValueError"},
+    "ValueError": {"Exception"},
+    "UnicodeDecodeError": {"ValueError"},
+    "aiohttp.ContentTypeError": {"aiohttp.ClientError"},
+    "aiohttp.ClientError": {"Exception"},
+    "aiohttp.ClientConnectorError": {"aiohttp.ClientOSError"},
+    "aiohttp.ClientOSError": {"aiohttp.ClientConnectionError"},
+    "aiohttp.ClientConnectionError": {"aiohttp.ClientError"},
+    "aiohttp.ServerConnectionError": {"aiohttp.ClientConnectionError"},
+    "aiohttp.ServerDisconnectedError": {"aiohttp.ServerConnectionError"},
+    "aiohttp.ServerTimeoutError": {"aiohttp.ServerConnectionError", "asyncio.TimeoutError"},
+    "aiohttp.ClientPayloadError": {"aiohttp.ClientError"},
+    "asyncio.TimeoutError": {"OSError", "Exception"},
+    "TimeoutError": {"OSError", "Exception"},
+    "ConnectionError": {"OSError"},
+    "OSError": {"Exception"},
+    "httpx.HTTPError": {"Exception"},
+    "httpx.DecodingError": {"httpx.HTTPError"},
+    "httpx.JSONDecodeError": {"ValueError", "httpx.HTTPError"},
+    "requests.RequestException": {"Exception"},
+    "requests.HTTPError": {"requests.RequestException"},
+    "requests.JSONDecodeError": {"ValueError", "requests.RequestException"},
+    "Exception": {"BaseException"},
+}
+
+# what can escape from each spelling of "read the response body"
+DECODE_RAISES: dict[str, set[str]] = {
+    "json": {"json.JSONDecodeError"},
+    "loads": {"json.JSONDecodeError"},
+    "model_validate_json": {"json.JSONDecodeError", "ValueError"},
+}
+# `await response.json()` is the aiohttp API, and aiohttp checks the Content-Type before
+# parsing, so a JSON body served as text/plain fails as ContentTypeError (an ClientError,
+# not a ValueError). httpx and requests parse synchronously and raise neither.
+ASYNC_JSON_RAISES = {"aiohttp.ContentTypeError"}
+# requests re-raises the decode failure as its own error type, which is a RequestException
+# as well as a ValueError, so `except requests.RequestException` catches it too.
+SYNC_JSON_RAISES = {"requests.JSONDecodeError"}
+
+SIDE_EFFECT_METHODS = {"post", "patch"}
+RETRY_WORDS = ("retry", "retries", "attempt", "attempts", "backoff")
+IGNORE_MARKER = "retry-audit: idempotent"
+_KNOWN_TYPES = set(_EXCEPTION_PARENTS) | {
+    parent for parents in _EXCEPTION_PARENTS.values() for parent in parents
+}
+
+
+def catches(parent: str, child: str) -> bool:
+    """True when `except <parent>` also catches an exception raised as `<child>`."""
+    if parent in ("bare", "BaseException"):
+        return True
+    if parent == child:
+        return True
+    seen = {child}
+    frontier = [child]
+    while frontier:
+        for up in _EXCEPTION_PARENTS.get(frontier.pop(), ()):
+            if up == parent:
+                return True
+            if up not in seen:
+                seen.add(up)
+                frontier.append(up)
+    return False
+
+
+@dataclass(frozen=True)
+class Finding:
+    file: str
+    func: str
+    loop_line: int
+    call_line: int
+    verb: str
+    decode: str
+    handler_line: int
+    caught: tuple[str, ...]
+    escaped: str
+    """The exception that reaches the clause, as it is actually raised."""
+
+    @property
+    def message(self) -> str:
+        return (
+            f"{self.verb.upper()} at line {self.call_line} is sent again when `{self.decode}()` "
+            f"raises {self.escaped}, caught by the retrying "
+            f"`except {', '.join(self.caught)}` at line {self.handler_line}"
+        )
+
+    def __str__(self) -> str:
+        return f"{self.file}:{self.call_line}: {self.func}: {self.message}"
+
+
+def _call_name(func: ast.expr) -> str:
+    if isinstance(func, ast.Attribute):
+        base = _call_name(func.value)
+        return f"{base}.{func.attr}" if base else func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _attr(func: ast.expr) -> str:
+    name = _call_name(func)
+    return name.rsplit(".", 1)[-1] if name else ""
+
+
+def _handler_names(node: ast.ExceptHandler) -> tuple[str, ...]:
+    if node.type is None:
+        return ("bare",)
+    elts = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+    named = tuple(_call_name(e) for e in elts if isinstance(e, (ast.Attribute, ast.Name)))
+    return named or ("bare",)
+
+
+def _assigned_names(node: ast.AST) -> set[str]:
+    out: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+            out.update(t.id for t in targets if isinstance(t, ast.Name))
+    return out
+
+
+def _value(node: ast.expr, state: dict, escaped: str, binder: str | None) -> bool | None:
+    """Three-valued (True / False / None=unknown) value of `node` for `escaped`."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.Name):
+        return state.get(node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _value(node.operand, state, escaped, binder)
+        return None if inner is None else not inner
+    if isinstance(node, ast.BoolOp):
+        vals = [_value(v, state, escaped, binder) for v in node.values]
+        if isinstance(node.op, ast.And):
+            return False if False in vals else (True if all(v is True for v in vals) else None)
+        return True if True in vals else (False if all(v is False for v in vals) else None)
+    if isinstance(node, ast.Call) and _attr(node.func) == "isinstance" and len(node.args) == 2:
+        arg = node.args[0]
+        if binder is None or not (isinstance(arg, ast.Name) and arg.id == binder):
+            return None
+        tested = node.args[1].elts if isinstance(node.args[1], ast.Tuple) else [node.args[1]]
+        names = [_call_name(t) for t in tested if isinstance(t, (ast.Name, ast.Attribute))]
+        if not names:
+            return None
+        if any(n and catches(n, escaped) for n in names):
+            return True
+        return False if all(n in _KNOWN_TYPES for n in names) else None
+    return None
+
+
+def _reaches(stmts: Iterable[ast.stmt], state: dict, escaped: str, binder: str | None) -> bool:
+    """True when control can get past `stmts`, i.e. reach the next iteration of the loop."""
+    for st in stmts:
+        if isinstance(st, ast.Continue):
+            return True
+        if isinstance(st, (ast.Break, ast.Raise, ast.Return)):
+            return False
+        if isinstance(st, ast.If):
+            test = _value(st.test, state, escaped, binder)
+            if test is None:
+                past = _reaches(st.body, dict(state), escaped, binder) or (
+                    _reaches(st.orelse, dict(state), escaped, binder) if st.orelse else True
+                )
+                for name in _assigned_names(st):
+                    state[name] = None
+            elif test:
+                past = _reaches(st.body, state, escaped, binder)
+            else:
+                past = _reaches(st.orelse, state, escaped, binder) if st.orelse else True
+            if not past:
+                return False
+            continue
+        if (
+            isinstance(st, ast.Assign)
+            and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Name)
+        ):
+            state[st.targets[0].id] = _value(st.value, state, escaped, binder)
+    return True
+
+
+def _retries(handler: ast.ExceptHandler, escaped: str) -> bool:
+    """Whether this clause really sends the request again when `escaped` is the failure."""
+    return _reaches(handler.body, {}, escaped, handler.name)
+
+
+def _commented_lines(source: str) -> dict[int, str]:
+    """Trailing comment text per line, for the `retry-audit: idempotent` opt-out."""
+    out: dict[int, str] = {}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT:
+                out[token.start[0]] = out.get(token.start[0], "") + token.string
+    except (tokenize.TokenError, IndentationError):
+        pass
+    return out
+
+
+def _decode_raises(spelling: str, awaited: bool, imports: set[str]) -> set[str]:
+    out = set(DECODE_RAISES[spelling])
+    if spelling == "json":
+        if awaited:
+            out |= ASYNC_JSON_RAISES
+        elif "requests" in imports:
+            out |= SYNC_JSON_RAISES
+    return out
+
+
+class _Analyzer:
+    """One retry loop: which decode failures can still reach an enclosing handler."""
+
+    def __init__(
+        self,
+        file: str,
+        func: str,
+        loop: ast.For | ast.While,
+        comments: dict[int, str],
+        imports: set[str],
+    ) -> None:
+        self.file = file
+        self.func = func
+        self.loop = loop
+        self.comments = comments
+        self.imports = imports
+        self.awaited: set[int] = set()
+        self.side_effects: list[tuple[int, str]] = []
+        self.findings: list[Finding] = []
+
+    def analyze(self) -> list[Finding]:
+        for child in ast.iter_child_nodes(self.loop):
+            self.walk(child, {})
+        unique: dict[tuple[int, int, str], Finding] = {}
+        for f in self.findings:
+            unique.setdefault((f.call_line, f.handler_line, f.escaped), f)
+        return sorted(unique.values(), key=lambda f: (f.call_line, f.handler_line, f.escaped))
+
+    def walk(self, node: ast.AST, pending: dict[str, str]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
+            self.awaited.add(id(node.value))
+        if isinstance(node, ast.Call):
+            attr = _attr(node.func)
+            if attr in SIDE_EFFECT_METHODS:
+                self.side_effects.append((node.lineno, attr))
+            elif attr in DECODE_RAISES:
+                for exc in _decode_raises(attr, id(node) in self.awaited, self.imports):
+                    pending.setdefault(exc, attr)
+        if isinstance(node, ast.Try):
+            self.visit_try(node, pending)
+            return
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Try):
+                self.visit_try(child, pending)
+            else:
+                self.walk(child, pending)
+
+    def visit_try(self, node: ast.Try, pending: dict[str, str]) -> None:
+        inner: dict[str, str] = {}
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ExceptHandler):
+                continue
+            if isinstance(child, ast.Try):
+                self.visit_try(child, inner)
+            else:
+                self.walk(child, inner)
+        for handler in node.handlers:
+            if not inner:
+                break
+            names = _handler_names(handler)
+            handled = {e for e in inner if any(catches(n, e) for n in names)}
+            for exc in sorted(handled):
+                if _retries(handler, exc):
+                    self.report(handler, names, {exc}, inner)
+            for exc in handled:
+                inner.pop(exc, None)
+        for child in list(node.orelse) + list(node.finalbody):
+            if isinstance(child, ast.Try):
+                self.visit_try(child, inner)
+            else:
+                self.walk(child, inner)
+        pending.update(inner)
+
+    def report(
+        self,
+        handler: ast.ExceptHandler,
+        names: tuple[str, ...],
+        handled: set[str],
+        decode_of: dict[str, str],
+    ) -> None:
+        verb, call_line = self.nearest_post(handler.lineno)
+        if not call_line:
+            # Nothing in this loop creates anything, so a retry cannot duplicate a record.
+            return
+        if IGNORE_MARKER in self.comments.get(call_line, ""):
+            return
+        for escaped in sorted(handled):
+            self.findings.append(
+                Finding(
+                    file=self.file,
+                    func=self.func,
+                    loop_line=self.loop.lineno,
+                    call_line=call_line,
+                    verb=verb,
+                    decode=decode_of.get(escaped, "json"),
+                    handler_line=handler.lineno,
+                    caught=names,
+                    escaped=escaped,
+                )
+            )
+
+    def nearest_post(self, before_line: int) -> tuple[str, int]:
+        earlier = [s for s in self.side_effects if s[0] <= before_line] or self.side_effects
+        return (earlier[-1][1], earlier[-1][0]) if earlier else ("", 0)
+
+
+def _is_retry_loop(loop: ast.For | ast.While) -> bool:
+    body = " ".join(ast.dump(child).lower() for child in ast.iter_child_nodes(loop))
+    if "sleep" in body:
+        return True
+    keyed = loop.target if isinstance(loop, ast.For) else loop.test
+    return any(word in ast.dump(keyed).lower() for word in RETRY_WORDS)
+
+
+def _imports(tree: ast.AST) -> set[str]:
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            out.add(node.module.split(".")[0])
+    return out
+
+
+def scan_source(source: str, path: str = "<string>") -> list[Finding]:
+    """Every place where a retry loop can re-send a request because reading its reply failed."""
+    tree = ast.parse(source, filename=path)
+    comments = _commented_lines(source)
+    imports = _imports(tree)
+    findings: list[Finding] = []
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+    for func in funcs:
+        for loop in [n for n in ast.walk(func) if isinstance(n, (ast.For, ast.While))]:
+            if _is_retry_loop(loop):
+                findings.extend(_Analyzer(path, func.name, loop, comments, imports).analyze())
+
+    unique: dict[tuple[str, int, int, str], Finding] = {}
+    for f in findings:
+        unique.setdefault((f.file, f.call_line, f.handler_line, f.escaped), f)
+    return sorted(unique.values(), key=lambda f: (f.file, f.call_line, f.handler_line, f.escaped))
+
+
+def scan_paths(paths: Iterable[str | Path]) -> list[Finding]:
+    out: list[Finding] = []
+    for raw in paths:
+        path = Path(raw)
+        files = sorted(path.rglob("*.py")) if path.is_dir() else [path]
+        for file in files:
+            hidden = {".git", "node_modules", "build", ".venv"}
+            if any(part.startswith(".") or part in hidden for part in file.parts):
+                continue
+            try:
+                out.extend(scan_source(file.read_text(encoding="utf-8"), str(file)))
+            except (SyntaxError, UnicodeDecodeError, OSError):
+                continue
+    return out
