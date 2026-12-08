@@ -168,10 +168,12 @@ counted as a failed send, which is the open question in [Scope](#scope).
 
 ## Sweep beyond livekit
 
-Same analysis, decorator pass on, over forty-six other Python trees — 87,247 `.py` files, and every
-count in this section is the printed output of one `retry-audit --stats` call on that tree, not a
-number kept in a notebook: `prefect`, `mlflow`, `huggingface_hub`, `litellm`, `storm`, `nucliadb`,
-`locust`, `crewai`, `astrbot`, `deer-flow`, apache/airflow, `snowflake-connector-python`,
+Same analysis, decorator pass on, over forty-two trees beyond livekit/agents — 84,238 `.py` files;
+counting livekit once makes forty-three trees and 85,570 files, and those forty-three are where the
+61,493 `mock.patch` sites in [the false-positive section](#mockpatch-is-not-an-http-patch)
+are counted. Every number in this section is the printed output of one `retry-audit --stats` call on
+that tree, not a number kept in a notebook: `prefect`, `mlflow`, `huggingface_hub`, `litellm`, `storm`,
+`nucliadb`, `locust`, `crewai`, `astrbot`, `deer-flow`, apache/airflow, `snowflake-connector-python`,
 `databricks-sql-python`, `clickhouse-connect`, `minio-py`, `opentelemetry-python`, `dagster`,
 `superset`, `pip`, `ansible`, `transformers`, `openai-python`, `botocore`, `distributed`,
 `streamlit`, `uvicorn`, `nats.py`, `client_python`, `deepeval`, `dd-trace-py`, `conan`,
@@ -356,9 +358,10 @@ and the reason every finding here ends as a question about a line.
 pytest
 ```
 
-39 tests: each of the shapes above as a reduced client, both retry spellings, the
+41 tests: each of the shapes above as a reduced client, both retry spellings, the
 `catches()` subtype rules they depend on, the `mock.patch` exclusion in both of its spellings
-(plus the case that a real client PATCH still reports in a file that imports `mock`), the
+(plus the case that a real client PATCH still reports in a file that imports `mock`), the two
+statements in [Scope](#scope) about what a body read is allowed to fail as, the
 `--stats` counters, and the CLI's exit codes and JSON record.
 
 ## Prior art
