@@ -130,26 +130,37 @@ checked the same way and are clean; the tool reports them as clean too.
 
 ## Sweep beyond livekit
 
-Same analysis, decorator pass on, over eleven other Python trees
+Same analysis, decorator pass on, over eighteen other Python trees
 (`prefect`, `mlflow`, `huggingface_hub`, `litellm`, `storm`, `nucliadb`, `locust`, `crewai`,
-`astrbot`, `browser-use`, `deer-flow`): livekit is the only one with a cluster of them. Six
-findings came back, and reading each one is what makes the tool worth running rather than
-just interesting —
+`astrbot`, `deer-flow`, apache/airflow, `snowflake-connector-python`, `databricks-sql-python`,
+`clickhouse-connect`, `minio-py`, `opentelemetry-python`, `dagster`, `superset`). Three produced
+real findings, and reading each one is what makes the tool worth running rather than just
+interesting —
 
-* `huggingface_hub/utils/_oauth_device.py:111`: repeats the device-authorization POST on a bad body.
-  Device-code polling *is* the design (RFC 8628), so this is the `# retry-audit: idempotent`
+* **apache/airflow**: 16 findings, all of them the Dataprep hook's 8 `@retry`-decorated POST
+  methods ([PR #78434](https://github.com/apache/airflow/pull/78434)). The rest of that tree has
+  97 retry-decorated functions, and the 3 others that send a POST or PATCH are correct code and
+  stay quiet: the Snowflake OAuth request retries only through
+  `retry_if_exception(_is_retryable_oauth_error)` and never parses the body inside the retried
+  call, and the two Cloud SQL PATCH loops wait for a long-running operation to finish rather than
+  re-sending the change.
+* `src/huggingface_hub/utils/_oauth_device.py:111`: repeats the device-authorization POST on a bad
+  body. Device-code polling *is* the design (RFC 8628), so this is the `# retry-audit: idempotent`
   case, not a bug.
-* `litellm/scripts/verify_adaptive_router.py:77`: `except Exception` → sleep → re-POST. Real,
-  but a local verification script, not the shipped client.
-* `browser_use/sync/auth.py:173` and `:225`: token poll under `except Exception`. Argues the
-  same way as the device-code case; worth a maintainer's read, not a drive-by PR.
-* `deer-flow/docs/experiments/.../common.py:86` and `:131`: the handler names the decode
-  error it just caught as a retryable condition. Experiment code, low value either way.
+* `deer-flow/docs/experiments/task-continuity-20260912/common.py:86` and `:131`: the handler names
+  the decode error it just caught as a retryable condition. Experiment code, low value either way.
 
-The decorator pass does reach real code — 7 decorated functions in `prefect` and `storm` —
-and reports none of them, because their bodies call an SDK or a `head`/`delete` instead of
-creating something. Silence there is the correct answer, and it is the reason the pass is
-guarded by the same "does this clause actually loop" check as the loops are.
+The rest are true negatives, which is the other half of the answer. `prefect` has 18
+retry-decorated functions (12 `@retry`, 6 `@retry_async_fn`) and not one of them sends a POST.
+`databricks-sql-python` has no `post`/`patch` call site in the tree at all, and
+`snowflake-connector-python`, `clickhouse-connect` and `minio-py` retry inside
+urllib3/`HTTPAdapter`, whose default `allowed_methods` excludes POST — a different question, one
+this tool does not try to answer.
+
+Two candidates were dropped because they were only ever present in a stale local clone:
+`browser_use/sync/auth.py` and `litellm/scripts/verify_adaptive_router.py` are both gone from
+upstream `main`. **Run this against a fresh checkout.** A finding on a path that no longer exists
+is not a finding, it is a closed PR.
 
 ## Scope
 
